@@ -229,4 +229,29 @@ struct EXT4WhiteoutTests {
             #expect(reader.exists(FilePath("/opt/app/cache/file")) == false)
         }
     }
+
+    @Test
+    func unlinkingFileWithExternalXattrBlockFreesXattrBlock() async throws {
+        let baselineFreeBlocks: UInt32 = try await withFormatter(prefix: "ext4-xattr-unlink-base") { formatter, imagePath in
+            try formatter.create(path: FilePath("/keep"), mode: EXT4.Inode.Mode(.S_IFREG, 0o644))
+            try formatter.close()
+            let reader = try EXT4.EXT4Reader(blockDevice: FilePath(imagePath.description))
+            return reader.superBlock.freeBlocksCountLow
+        }
+
+        let afterUnlinkFreeBlocks: UInt32 = try await withFormatter(prefix: "ext4-xattr-unlink-test") { formatter, imagePath in
+            try formatter.create(path: FilePath("/keep"), mode: EXT4.Inode.Mode(.S_IFREG, 0o644))
+            try formatter.create(
+                path: FilePath("/temp"),
+                mode: EXT4.Inode.Mode(.S_IFREG, 0o644),
+                xattrs: ["user.big": Data(repeating: 0x58, count: 128)]
+            )
+            try formatter.unlink(path: FilePath("/temp"))
+            try formatter.close()
+            let reader = try EXT4.EXT4Reader(blockDevice: FilePath(imagePath.description))
+            return reader.superBlock.freeBlocksCountLow
+        }
+
+        #expect(afterUnlinkFreeBlocks == baselineFreeBlocks)
+    }
 }

@@ -96,6 +96,9 @@ extension EXT4 {
             guard blockSize >= 1024 && blockSize <= 4096 && blockSize.nonzeroBitCount == 1 else {
                 throw Error.invalidBlockSize(blockSize)
             }
+            guard minDiskSize > 0 else {
+                throw Error.cannotResizeFS(minDiskSize)
+            }
             let minimumBlockCount = (minDiskSize - 1) / UInt64(blockSize) + 1
             guard minimumBlockCount <= UInt64(UInt32.max) else {
                 throw Error.cannotResizeFS(minDiskSize)
@@ -336,6 +339,9 @@ extension EXT4 {
             }
             for block in self.unownedBlocks.removeValue(forKey: pathNode.inode) ?? [] {
                 self.deletedBlocks.append((start: block.start, end: block.end))
+            }
+            if pathInode.xattrBlockLow != 0 {
+                self.deletedBlocks.append((start: pathInode.xattrBlockLow, end: pathInode.xattrBlockLow + 1))
             }
             let now = Date().fs()
             pathInode = Inode()
@@ -665,12 +671,10 @@ extension EXT4 {
                 childInode.sizeHigh = size.hi
                 childInode.mode |= 0o777
                 childInode.flags = 0
-                if linkPath.count < 60 {
-                    childInode.blocksLow = 0
-                } else {
+                if linkPath.count >= 60 {
                     childInode = try self.writeExtents(childInode, (startBlock, endBlock))
-                    childInode.blocksLow = 8
                 }
+                childInode.blocksLow *= (self.blockSize / 512)
                 return
             }
             // regular file
@@ -680,8 +684,8 @@ extension EXT4 {
                     let tempBuf: UnsafeMutablePointer<UInt8>
                     let bufferSize: Int
                     let shouldDeallocate: Bool
-                    if let fileBuffer {
-                        tempBuf = fileBuffer.baseAddress!
+                    if let fileBuffer, let baseAddress = fileBuffer.baseAddress, !fileBuffer.isEmpty {
+                        tempBuf = baseAddress
                         bufferSize = fileBuffer.count
                         shouldDeallocate = false
                     } else {
@@ -694,7 +698,14 @@ extension EXT4 {
                             tempBuf.deallocate()
                         }
                     }
-                    while case let block = buf.read(tempBuf, maxLength: bufferSize), block > 0 {
+                    while true {
+                        let block = buf.read(tempBuf, maxLength: bufferSize)
+                        if block < 0 {
+                            throw Error.failedToReadStream
+                        }
+                        if block == 0 {
+                            break
+                        }
                         size += UInt64(block)
                         if size > EXT4.MaxFileSize {
                             throw Error.fileTooBig(size)
@@ -1537,6 +1548,7 @@ extension EXT4 {
             case invalidBlockSize(_ size: UInt32)
             case journalTooSmall(_ size: UInt64)
             case journalTooLarge(_ size: UInt64)
+            case failedToReadStream
             public var description: String {
                 switch self {
                 case .notDirectory(let path):
@@ -1577,6 +1589,8 @@ extension EXT4 {
                     return "requested journal size \(size) bytes is too small; minimum is \(EXT4.MinJournalBlocks) blocks (JBD2_MIN_JOURNAL_BLOCKS)"
                 case .journalTooLarge(let size):
                     return "requested journal size \(size) bytes is too large"
+                case .failedToReadStream:
+                    return "failed to read file contents from stream"
                 }
 
             }
