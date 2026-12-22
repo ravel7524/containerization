@@ -198,14 +198,30 @@ extension ImageStore {
 
         private func fetch(_ descriptor: Descriptor) async throws {
             let encoded = try descriptor.digest.validatedDigestEncoding()
-            if self.reusesStoredContent, try await self.contentStore.copy(digest: descriptor.digest, to: ingestDir.appendingPathComponent(encoded)) {
+            let destination = ingestDir.appendingPathComponent(encoded)
+            if FileManager.default.fileExists(atPath: destination.path) {
                 await progress?([
-                    // Count the size of the blob
                     .addSize(descriptor.size),
-                    // Count the number of blobs
                     .addItems(1),
                 ])
                 return
+            }
+            if self.reusesStoredContent {
+                let copied: Bool
+                do {
+                    copied = try await self.contentStore.copy(digest: descriptor.digest, to: destination)
+                } catch let err as NSError where err.code == NSFileWriteFileExistsError {
+                    copied = true
+                }
+                if copied {
+                    await progress?([
+                        // Count the size of the blob
+                        .addSize(descriptor.size),
+                        // Count the number of blobs
+                        .addItems(1),
+                    ])
+                    return
+                }
             }
 
             if descriptor.size > 1.mib() {

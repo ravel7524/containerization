@@ -243,4 +243,35 @@ public class ImageStoreTests: ContainsAuth {
     @Test func testGetOrNilMissingReference() async throws {
         #expect(try await self.store.getOrNil(reference: "registry.local/missing:latest") == nil)
     }
+
+    @Test func testLoadMultipleReferencesSharingStoredBlobs() async throws {
+        let tempDir = try extractScratch(removing: [])
+        defer {
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let initial = try await self.store.load(from: tempDir)
+        let originalRef = try #require(initial.first?.reference)
+
+        let refA = "registry.local/integration-tests/repro:a"
+        let refB = "registry.local/integration-tests/repro:b"
+        _ = try await self.store.tag(existing: originalRef, new: refA)
+        _ = try await self.store.tag(existing: originalRef, new: refB)
+
+        let savedDir = FileManager.default.uniqueTemporaryDirectory(create: true)
+        defer {
+            try? FileManager.default.removeItem(at: savedDir)
+        }
+        try await self.store.save(references: [refA, refB], out: savedDir)
+
+        try await self.store.delete(reference: refA)
+        try await self.store.delete(reference: refB)
+
+        let loaded = try await self.store.load(from: savedDir)
+        #expect(loaded.count == 2)
+        let refs = Set(loaded.map(\.reference))
+        #expect(refs == [refA, refB])
+        #expect(try await self.store.getOrNil(reference: refA) != nil)
+        #expect(try await self.store.getOrNil(reference: refB) != nil)
+    }
 }
