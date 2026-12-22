@@ -75,23 +75,31 @@ extension EXT4.XAttrEntry {
         }
         nameLength = bytes[0]
         nameIndex = bytes[1]
-        let rawValue = Array(bytes[2...3])
-        valueOffset = rawValue.withUnsafeBytes { $0.loadLittleEndian(as: UInt16.self) }
-
-        let rawValueInum = Array(bytes[4...7])
-        valueInum = rawValueInum.withUnsafeBytes { $0.loadLittleEndian(as: UInt32.self) }
-
-        let rawSize = Array(bytes[8...11])
-        valueSize = rawSize.withUnsafeBytes { $0.loadLittleEndian(as: UInt32.self) }
-
-        let rawHash = Array(bytes[12...])
-        hash = rawHash.withUnsafeBytes { $0.loadLittleEndian(as: UInt32.self) }
+        let decoded: (valueOffset: UInt16, valueInum: UInt32, valueSize: UInt32, hash: UInt32) =
+            bytes.withUnsafeBytes { raw in
+                (
+                    UInt16(littleEndian: raw.loadUnaligned(fromByteOffset: 2, as: UInt16.self)),
+                    UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self)),
+                    UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self)),
+                    UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 12, as: UInt32.self)),
+                )
+            }
+        valueOffset = decoded.valueOffset
+        valueInum = decoded.valueInum
+        valueSize = decoded.valueSize
+        hash = decoded.hash
     }
 }
 
 extension EXT4 {
-    static func tupleToArray<T>(_ tuple: T) -> [UInt8] {
-        let reflection = Mirror(reflecting: tuple)
-        return reflection.children.compactMap { $0.value as? UInt8 }
+    /// Copies the contiguous bytes of a homogeneous `UInt8` tuple into an array.
+    ///
+    /// Callers must pass only homogeneous `UInt8` tuples (such as `Inode.block` or `Inode.inlineXattrs`).
+    static func tupleToArray<T: BitwiseCopyable>(_ tuple: T) -> [UInt8] {
+        precondition(
+            MemoryLayout<T>.alignment == MemoryLayout<UInt8>.alignment,
+            "tupleToArray requires a byte-aligned tuple of UInt8"
+        )
+        return withUnsafeBytes(of: tuple) { Array($0) }
     }
 }
