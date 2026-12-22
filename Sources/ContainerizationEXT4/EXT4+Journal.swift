@@ -130,14 +130,14 @@ extension EXT4.Formatter {
         // s_users[0] at 0x100 (first entry of 768-byte users array)
         buf[0x100..<0x110] = uuidBytes[...]
 
-        try self.handle.write(contentsOf: buf)
+        try buf.withUnsafeBytes { try self.writeBytes($0) }
     }
 
     private func skipJournalBlocks(count: UInt32) throws {
         guard count > 0 else { return }
         // Widen before multiplying so the byte offset is calculated without UInt32 overflow.
         let totalBytes = UInt64(count) * UInt64(self.blockSize)
-        try self.handle.seek(toOffset: self.pos + totalBytes)
+        try self.seekTo(offset: self.pos + totalBytes)
     }
 
     private func setupJournalInode(startBlock: UInt32, endBlock: UInt32) throws {

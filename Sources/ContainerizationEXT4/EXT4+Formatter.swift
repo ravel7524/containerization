@@ -119,6 +119,8 @@ extension EXT4 {
             }
             let zero: [UInt8] = [0]
             try self.handle.write(contentsOf: zero)
+            self.writeBuffer.reserveCapacity(Self.writeBufferCapacity)
+            self.currentPos = self.size
             // step #1
             self.inodes = [
                 Ptr(Inode()),  // defective block inode
@@ -586,7 +588,9 @@ extension EXT4 {
                         try self.seek(block: self.currentBlock + 1)
                     }
                     childInode.xattrBlockLow = self.currentBlock
-                    try self.handle.write(contentsOf: buffer)
+                    try buffer.withUnsafeBytes { bytes in
+                        try self.writeBytes(bytes)
+                    }
                     childInode.blocksLow += 1
                 }
             }
@@ -652,7 +656,7 @@ extension EXT4 {
                 } else {
                     try linkPath.withUnsafeBytes { buffer in
                         try withUnsafeLittleEndianBuffer(of: buffer) { b in
-                            try self.handle.write(contentsOf: b)
+                            try self.writeBytes(b)
                         }
                         size += UInt64(buffer.count)
                     }
@@ -701,7 +705,7 @@ extension EXT4 {
                         }
                         let data = UnsafeRawBufferPointer(start: tempBuf, count: block)
                         try withUnsafeLittleEndianBuffer(of: data) { b in
-                            try self.handle.write(contentsOf: b)
+                            try self.writeBytes(b)
                         }
                     }
                 }
@@ -760,13 +764,17 @@ extension EXT4 {
             var breadthWiseChildTree: [(parent: Ptr<FileTree.FileTreeNode>?, child: Ptr<FileTree.FileTreeNode>)] = [
                 (nil, self.tree.root)
             ]
-            while !breadthWiseChildTree.isEmpty {
-                let (parent, child) = breadthWiseChildTree.removeFirst()
+            var head = 0
+            while head < breadthWiseChildTree.count {
+                let (parent, child) = breadthWiseChildTree[head]
+                head += 1
                 try self.commit(parent, child)  // commit directories iteratively
                 if child.pointee.link != nil {
                     continue
                 }
-                breadthWiseChildTree.append(contentsOf: child.pointee.children.map { (child, $0) })
+                for grandChild in child.pointee.children {
+                    breadthWiseChildTree.append((child, grandChild))
+                }
             }
 
             // Generate UUID once; shared by filesystem superblock and JBD2 superblock.
@@ -881,6 +889,7 @@ extension EXT4 {
                 guard newSize / UInt64(self.blockSize) <= UInt64(UInt32.max) else {
                     throw Error.cannotResizeFS(newSize)
                 }
+                try self.flush()
                 self.size = newSize
                 // ftruncate preserves sparse holes and handles both growth and a removable
                 // trailing partial group without disturbing the file position.
@@ -957,8 +966,13 @@ extension EXT4 {
 
                 // mark deleted blocks as free
                 for block in self.deletedBlocks {
-                    for i in block.start..<block.end where i / self.blocksPerGroup == group {
-                        let j = i % self.blocksPerGroup
+                    let clippedStart = max(UInt64(block.start), groupStart)
+                    let clippedEnd = min(UInt64(block.end), groupEnd)
+                    guard clippedStart < clippedEnd else {
+                        continue
+                    }
+                    for i in clippedStart..<clippedEnd {
+                        let j = UInt32(i - groupStart)
                         blocks -= UInt32((bitmap[Int(j / 8)] >> (j % 8)) & 1)
                         bitmap[Int(j / 8)] &= ~(1 << (j % 8))
                     }
@@ -988,7 +1002,7 @@ extension EXT4 {
                 // write bitmap
                 try bitmap.withUnsafeBytes { bitmapBytes in
                     try withUnsafeLittleEndianBuffer(of: bitmapBytes) { b in
-                        try self.handle.write(contentsOf: b)
+                        try self.writeBytes(b)
                     }
                 }
 
@@ -1085,20 +1099,20 @@ extension EXT4 {
                 )
 
                 try self.seek(block: UInt32(blockBitmapOffset))
-                try self.handle.write(contentsOf: groupBlockBitmap)
-                try self.handle.write(contentsOf: inodeBitmap)
+                try groupBlockBitmap.withUnsafeBytes { try self.writeBytes($0) }
+                try inodeBitmap.withUnsafeBytes { try self.writeBytes($0) }
             }
 
             try self.seek(block: 1)
 
             for groupDescriptor in groupDescriptors {
                 try withUnsafeLittleEndianBytes(of: groupDescriptor) { bytes in
-                    try self.handle.write(contentsOf: bytes)
+                    try self.writeBytes(bytes)
                 }
             }
             // write superblock
             try self.seek(block: 0)
-            try self.handle.write(contentsOf: Array<UInt8>.init(repeating: 0, count: 1024))
+            try self.writeZeros(count: 1024)
             let computedInodes = totalGroups * blockGroupSize.inodesPerGroup
             let totalFreeBlocks = fsBlocks - UInt64(totalBlocks)
             var superblock = SuperBlock()
@@ -1175,12 +1189,17 @@ extension EXT4 {
             // s_checksum: superblock checksum not enabled (no metadata_csum feature bit)
 
             try withUnsafeLittleEndianBytes(of: superblock) { bytes in
-                try self.handle.write(contentsOf: bytes)
+                try self.writeBytes(bytes)
             }
-            try self.handle.write(contentsOf: Array<UInt8>.init(repeating: 0, count: 2048))
+            try self.writeZeros(count: 2048)
+            try self.flush()
         }
 
         // MARK: Private and internal methods and properties
+        private static let writeBufferCapacity = 256 * 1024
+        private static let directWriteThreshold = 64 * 1024
+        private var writeBuffer: [UInt8] = []
+        private var currentPos: UInt64 = 0
         private var tree: FileTree
         private var deletedBlocks: [(start: UInt32, end: UInt32)] = []
         private var unownedBlocks: [InodeNumber: [(start: UInt32, end: UInt32)]] = [:]
@@ -1191,18 +1210,70 @@ extension EXT4 {
         let journalConfig: JournalConfig?
 
         var pos: UInt64 {
-            guard let offset = try? self.handle.offset() else {
-                return 0
-            }
-            return offset
+            currentPos
         }
 
         var currentBlock: UInt32 {
             self.pos / self.blockSize
         }
 
+        func flush() throws {
+            guard !self.writeBuffer.isEmpty else {
+                return
+            }
+            try self.handle.write(contentsOf: self.writeBuffer)
+            self.writeBuffer.removeAll(keepingCapacity: true)
+        }
+
+        func writeBytes(_ bytes: UnsafeRawBufferPointer) throws {
+            guard !bytes.isEmpty else {
+                return
+            }
+            if bytes.count >= Self.directWriteThreshold {
+                try self.flush()
+                try self.handle.write(contentsOf: bytes)
+                self.currentPos += UInt64(bytes.count)
+                return
+            }
+            if self.writeBuffer.count + bytes.count > Self.writeBufferCapacity {
+                try self.flush()
+            }
+            self.writeBuffer.append(contentsOf: bytes)
+            self.currentPos += UInt64(bytes.count)
+        }
+
+        func writeZeros(count: Int) throws {
+            var remaining = count
+            while remaining > 0 {
+                let space = Self.writeBufferCapacity - self.writeBuffer.count
+                if space == 0 {
+                    try self.flush()
+                    continue
+                }
+                let chunk = min(remaining, space)
+                self.writeBuffer.append(contentsOf: repeatElement(0 as UInt8, count: chunk))
+                self.currentPos += UInt64(chunk)
+                remaining -= chunk
+            }
+        }
+
+        func seekTo(offset: UInt64) throws {
+            if offset == self.currentPos {
+                return
+            }
+            // Sub-block forward alignment stays within the current block (never a sparse hole),
+            // so pad with zeros in the buffer instead of flushing and issuing lseek(2).
+            if offset > self.currentPos && offset - self.currentPos < UInt64(self.blockSize) {
+                try self.writeZeros(count: Int(offset - self.currentPos))
+                return
+            }
+            try self.flush()
+            try self.handle.seek(toOffset: offset)
+            self.currentPos = offset
+        }
+
         func seek(block: UInt32) throws {
-            try self.handle.seek(toOffset: UInt64(block) * blockSize)
+            try self.seekTo(offset: UInt64(block) * UInt64(blockSize))
         }
 
         private func commitInodeTable(blockGroups: UInt32, inodesPerGroup: UInt32) throws -> UInt64 {
@@ -1213,18 +1284,20 @@ extension EXT4 {
             let inodeTableOffset = UInt64(currentBlock)
 
             let inodeSize = MemoryLayout<Inode>.size
+            let inodePadding = Int(EXT4.InodeSize) - inodeSize
             // Write InodeTable
             for inode in self.inodes {
                 try withUnsafeLittleEndianBytes(of: inode.pointee) { bytes in
-                    try handle.write(contentsOf: bytes)
+                    try self.writeBytes(bytes)
                 }
-                try self.handle.write(
-                    contentsOf: Array<UInt8>.init(repeating: 0, count: Int(EXT4.InodeSize) - inodeSize))
+                if inodePadding > 0 {
+                    try self.writeZeros(count: inodePadding)
+                }
             }
             let tableSize: UInt64 = UInt64(EXT4.InodeSize) * blockGroups * inodesPerGroup
             let rest = tableSize - UInt64(self.inodes.count) * EXT4.InodeSize
             if rest > 0 {
-                try self.handle.seek(toOffset: self.pos + rest)
+                try self.seekTo(offset: self.pos + rest)
             }
             return inodeTableOffset
         }
@@ -1406,16 +1479,16 @@ extension EXT4 {
                         start: blocks.start,
                         offset: offset)
                     try withUnsafeLittleEndianBytes(of: leafNode.header) { bytes in
-                        try self.handle.write(contentsOf: bytes)
+                        try self.writeBytes(bytes)
                     }
                     for leaf in leafNode.leaves {
                         try withUnsafeLittleEndianBytes(of: leaf) { bytes in
-                            try self.handle.write(contentsOf: bytes)
+                            try self.writeBytes(bytes)
                         }
                     }
                     let extentTail = ExtentTail(checksum: leafNode.leaves.last!.block)
                     try withUnsafeLittleEndianBytes(of: extentTail) { bytes in
-                        try self.handle.write(contentsOf: bytes)
+                        try self.writeBytes(bytes)
                     }
                     root.indices.append(extentIdx)
                 }
@@ -1462,11 +1535,13 @@ extension EXT4 {
             guard self.inodes[Int(inode) - 1].pointee.linksCount > 0 else {
                 return
             }
-            guard let nameData = name.data(using: .utf8), nameData.count <= UInt8.max else {
+            var utf8Name = name
+            let nameLength = utf8Name.utf8.count
+            guard nameLength <= UInt8.max else {
                 throw Error.invalidName(name)
             }
             let directoryEntrySize = MemoryLayout<DirectoryEntry>.size
-            let rlb = directoryEntrySize + nameData.count
+            let rlb = directoryEntrySize + nameLength
             let rl = (rlb + 3) & ~3
             if left < rl + 12 {
                 try self.finishDirEntryBlock(&left)
@@ -1480,19 +1555,21 @@ extension EXT4 {
             let entry = DirectoryEntry(
                 inode: inodeNum,
                 recordLength: UInt16(rl),
-                nameLength: UInt8(nameData.count),
+                nameLength: UInt8(nameLength),
                 fileType: mode.fileType()
             )
             try withUnsafeLittleEndianBytes(of: entry) { bytes in
-                try self.handle.write(contentsOf: bytes)
+                try self.writeBytes(bytes)
             }
 
-            try nameData.withUnsafeBytes { buffer in
-                try withUnsafeLittleEndianBuffer(of: buffer) { b in
-                    try self.handle.write(contentsOf: b)
+            try utf8Name.withUTF8 { buffer in
+                try withUnsafeLittleEndianBuffer(of: UnsafeRawBufferPointer(buffer)) { b in
+                    try self.writeBytes(b)
                 }
             }
-            try self.handle.write(contentsOf: [UInt8](repeating: 0, count: rl - rlb))
+            if rl > rlb {
+                try self.writeZeros(count: rl - rlb)
+            }
             left = left - rl
         }
 
@@ -1508,13 +1585,13 @@ extension EXT4 {
                 fileType: 0
             )
             try withUnsafeLittleEndianBytes(of: entry) { bytes in
-                try self.handle.write(contentsOf: bytes)
+                try self.writeBytes(bytes)
             }
             left = left - MemoryLayout<DirectoryEntry>.size
             if left < 4 {
                 throw Error.noSpaceForTrailingDEntry
             }
-            try self.handle.write(contentsOf: [UInt8](repeating: 0, count: Int(left)))
+            try self.writeZeros(count: Int(left))
         }
 
         public enum Error: Swift.Error, CustomStringConvertible, Sendable, Equatable {
