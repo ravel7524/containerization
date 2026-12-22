@@ -41,15 +41,20 @@ public struct ArchiveEntryReader: ReadableStream {
     /// Reads up to `maxLength` bytes into the provided buffer.
     /// Returns the number of bytes actually read, 0 for EOF, or -1 for error.
     public func read(_ buffer: UnsafeMutablePointer<UInt8>, maxLength: Int) -> Int {
-        guard let archive = reader?.underlying else { return -1 }
+        guard let reader, let archive = reader.underlying else { return -1 }
         let bytesRead = archive_read_data(archive, buffer, maxLength)
-        return bytesRead < 0 ? -1 : bytesRead
+        if bytesRead < 0 {
+            reader.recordStreamFailure(bytesRead)
+            return -1
+        }
+        return bytesRead
     }
 }
 
 /// A class responsible for reading entries from an archive file.
 public final class ArchiveReader {
-    private static let chunkSize = 4 * 1024 * 1024
+    private static let ioBufferSize = 128 * 1024
+    private static let maxPreallocatedEntryBytes = 4 * 1024 * 1024
 
     /// A pointer to the underlying `archive` C structure.
     var underlying: OpaquePointer?
@@ -58,7 +63,7 @@ public final class ArchiveReader {
     private var tempFile: URL?
     private var streamFailure: ArchiveError?
 
-    private func recordStreamFailure(_ code: some BinaryInteger) {
+    fileprivate func recordStreamFailure(_ code: some BinaryInteger) {
         guard streamFailure == nil else {
             return
         }
@@ -114,7 +119,7 @@ public final class ArchiveReader {
             .checkOk(elseThrow: .unableToAddFilter(filter.code, filter))
 
         let fd = fileHandle.fileDescriptor
-        try archive_read_open_fd(underlying, fd, 4096)
+        try archive_read_open_fd(underlying, fd, Self.ioBufferSize)
             .checkOk(elseThrow: { .unableToOpenArchive($0) })
     }
 
@@ -136,7 +141,7 @@ public final class ArchiveReader {
             try ZstdArchiveSource.open(archive: underlying, source: handle)
                 .checkOk(elseThrow: { .unableToOpenArchive($0) })
         } else {
-            try archive_read_open_fd(underlying, handle.fileDescriptor, 4096)
+            try archive_read_open_fd(underlying, handle.fileDescriptor, Self.ioBufferSize)
                 .checkOk(elseThrow: { .unableToOpenArchive($0) })
         }
     }
@@ -218,26 +223,36 @@ extension ArchiveReader: Sequence {
     }
 
     internal func readDataForEntry(_ entry: WriteEntry) -> Data {
-        let bufferSize = Int(Swift.min(entry.size ?? 4096, 4096))
-        var entry = Data()
-        var part = Data(count: bufferSize)
+        let hintedSize = entry.size
+        if let hintedSize, hintedSize == 0 {
+            return Data()
+        }
+        let bufferSize: Int
+        if let hintedSize, hintedSize > 0 {
+            bufferSize = Int(Swift.min(hintedSize, Int64(Self.ioBufferSize)))
+        } else {
+            bufferSize = Self.ioBufferSize
+        }
+
+        var result = Data()
+        if let hintedSize, hintedSize > 0 {
+            result.reserveCapacity(Int(Swift.min(hintedSize, Int64(Self.maxPreallocatedEntryBytes))))
+        }
+
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        defer { buffer.deallocate() }
+
         while true {
-            let c = part.withUnsafeMutableBytes { buffer in
-                guard let baseAddress = buffer.baseAddress else {
-                    return 0
-                }
-                return archive_read_data(self.underlying, baseAddress, buffer.count)
-            }
-            guard c > 0 else {
-                if c < 0 {
-                    recordStreamFailure(c)
+            let bytesRead = archive_read_data(self.underlying, buffer, bufferSize)
+            guard bytesRead > 0 else {
+                if bytesRead < 0 {
+                    recordStreamFailure(bytesRead)
                 }
                 break
             }
-            part.count = c
-            entry.append(part)
+            result.append(buffer, count: bytesRead)
         }
-        return entry
+        return result
     }
 }
 
@@ -275,6 +290,10 @@ extension ArchiveReader {
         let rootFileDescriptor = try FileDescriptor.open(rootFilePath, .readOnly, options: [.closeOnExec])
         defer { try? rootFileDescriptor.close() }
 
+        let copyBuffer = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: Self.ioBufferSize)
+        defer { copyBuffer.deallocate() }
+        var dirCache = ExtractedDirectoryCache(root: rootFileDescriptor)
+
         // Iterate and extract archive entries, collecting rejected paths.
         var foundEntry = false
         var rejectedPaths = [String]()
@@ -291,7 +310,8 @@ extension ArchiveReader {
                 entry: entry,
                 dataReader: dataReader,
                 memberPath: memberPath,
-                rootFileDescriptor: rootFileDescriptor
+                dirCache: &dirCache,
+                copyBuffer: copyBuffer
             )
 
             if !extracted {
@@ -349,7 +369,8 @@ extension ArchiveReader {
         entry: WriteEntry,
         dataReader: ArchiveEntryReader,
         memberPath: FilePath,
-        rootFileDescriptor: FileDescriptor
+        dirCache: inout ExtractedDirectoryCache,
+        copyBuffer: UnsafeMutableBufferPointer<UInt8>
     ) throws -> Bool {
         guard let lastComponent = memberPath.lastComponent else {
             return false
@@ -360,40 +381,85 @@ extension ArchiveReader {
         do {
             switch type {
             case .regular:
-                try FileDescriptorOps.mkdir(rootFileDescriptor, relativePath, makeIntermediates: true) { fd in
-                    // Remove existing entry if present (mimics containerd's "last entry wins" behavior)
-                    try? FileDescriptorOps.unlinkRecursive(fd, filename: lastComponent)
-
-                    // Open file for writing using openat with O_NOFOLLOW to prevent TOC-TOU attacks
-                    let fileMode = entry.permissions & 0o777  // Mask to permission bits only
-                    let fileFd = openat(fd.rawValue, lastComponent.string, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, fileMode)
-                    guard fileFd >= 0 else {
-                        throw ArchiveError.failedToExtractArchive("failed to create file: \(memberPath)")
-                    }
-                    defer { close(fileFd) }
-
-                    try Self.copyDataReaderToFd(dataReader: dataReader, fileFd: fileFd, memberPath: memberPath)
-                    setFileAttributes(fd: fileFd, entry: entry)
+                guard lastComponent != ".." else {
+                    return false
                 }
+                if lastComponent == "." {
+                    _ = try ExtractedDirectoryCache.validateAndNormalize(relativePath)
+                    throw ArchiveError.failedToExtractArchive("failed to create file: \(memberPath)")
+                }
+                let parent = try dirCache.directoryDescriptor(for: relativePath, makeIntermediates: true)
+                defer {
+                    if parent.owned {
+                        try? parent.fd.close()
+                    }
+                }
+
+                // Open file for writing using openat with O_NOFOLLOW to prevent TOC-TOU attacks
+                let fileMode = entry.permissions & 0o777  // Mask to permission bits only
+                var opened = Self.openRegularFileExclusive(in: parent.fd, name: lastComponent.string, mode: fileMode)
+                if opened.fd < 0 && (opened.err == EEXIST || opened.err == EISDIR || opened.err == ELOOP) {
+                    // Remove existing entry if present (mimics containerd's "last entry wins" behavior)
+                    try? FileDescriptorOps.unlinkRecursive(parent.fd, filename: lastComponent)
+                    opened = Self.openRegularFileExclusive(in: parent.fd, name: lastComponent.string, mode: fileMode)
+                    // The removed entry can be cached under another spelling on a case-insensitive file system, so
+                    // drop every cached directory. This closes `parent.fd`, which isn't used after this point.
+                    dirCache.invalidatePrefix([])
+                }
+                guard opened.fd >= 0 else {
+                    throw ArchiveError.failedToExtractArchive("failed to create file: \(memberPath)")
+                }
+                defer { close(opened.fd) }
+
+                try Self.copyDataReaderToFd(
+                    dataReader: dataReader,
+                    fileFd: opened.fd,
+                    memberPath: memberPath,
+                    buffer: copyBuffer
+                )
+                setFileAttributes(fd: opened.fd, entry: entry)
             case .directory:
-                try FileDescriptorOps.mkdir(rootFileDescriptor, memberPath, makeIntermediates: true) { fd in
-                    setFileAttributes(fd: fd.rawValue, entry: entry)
+                let dir = try dirCache.directoryDescriptor(for: memberPath, makeIntermediates: true)
+                defer {
+                    if dir.owned {
+                        try? dir.fd.close()
+                    }
+                }
+                setFileAttributes(fd: dir.fd.rawValue, entry: entry)
+                if (entry.permissions & 0o500) != 0o500 {
+                    dirCache.invalidatePrefix([])
                 }
             case .symbolicLink:
                 guard let targetPath = (entry.symlinkTarget.map { FilePath($0) }) else {
                     return false
                 }
-                var symlinkCreated = false
-                try FileDescriptorOps.mkdir(rootFileDescriptor, relativePath, makeIntermediates: true) { fd in
-                    // Remove existing entry if present (mimics containerd's "last entry wins" behavior)
-                    try? FileDescriptorOps.unlinkRecursive(fd, filename: lastComponent)
-
-                    guard symlinkat(targetPath.string, fd.rawValue, lastComponent.string) == 0 else {
-                        throw ArchiveError.failedToExtractArchive("failed to create symlink: \(targetPath) <- \(memberPath)")
-                    }
-                    symlinkCreated = true
+                guard lastComponent != ".." else {
+                    return false
                 }
-                return symlinkCreated
+                if lastComponent == "." {
+                    _ = try ExtractedDirectoryCache.validateAndNormalize(relativePath)
+                    throw ArchiveError.failedToExtractArchive("failed to create symlink: \(targetPath) <- \(memberPath)")
+                }
+                let parent = try dirCache.directoryDescriptor(for: relativePath, makeIntermediates: true)
+                defer {
+                    if parent.owned {
+                        try? parent.fd.close()
+                    }
+                }
+
+                var created = Self.createSymlink(target: targetPath.string, in: parent.fd, name: lastComponent.string)
+                if created.result != 0 && created.err == EEXIST {
+                    // Remove existing entry if present (mimics containerd's "last entry wins" behavior)
+                    try? FileDescriptorOps.unlinkRecursive(parent.fd, filename: lastComponent)
+                    created = Self.createSymlink(target: targetPath.string, in: parent.fd, name: lastComponent.string)
+                    // The removed entry can be cached under another spelling on a case-insensitive file system, so
+                    // drop every cached directory. This closes `parent.fd`, which isn't used after this point.
+                    dirCache.invalidatePrefix([])
+                }
+                guard created.result == 0 else {
+                    throw ArchiveError.failedToExtractArchive("failed to create symlink: \(targetPath) <- \(memberPath)")
+                }
+                return true
             default:
                 return false
             }
@@ -419,13 +485,43 @@ extension ArchiveReader {
         }
     }
 
-    private static func copyDataReaderToFd(dataReader: ArchiveEntryReader, fileFd: Int32, memberPath: FilePath) throws {
-        var buffer = [UInt8](repeating: 0, count: ArchiveReader.chunkSize)
+    private static func openRegularFileExclusive(in parentFd: FileDescriptor, name: String, mode: mode_t) -> (fd: Int32, err: Int32) {
         while true {
-            let bytesRead = buffer.withUnsafeMutableBufferPointer { bufferPtr in
-                guard let baseAddress = bufferPtr.baseAddress else { return 0 }
-                return dataReader.read(baseAddress, maxLength: bufferPtr.count)
+            let fd = openat(parentFd.rawValue, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
+            if fd >= 0 {
+                return (fd, 0)
             }
+            let err = errno
+            if err != EINTR {
+                return (-1, err)
+            }
+        }
+    }
+
+    private static func createSymlink(target: String, in parentFd: FileDescriptor, name: String) -> (result: Int32, err: Int32) {
+        while true {
+            let result = symlinkat(target, parentFd.rawValue, name)
+            if result == 0 {
+                return (0, 0)
+            }
+            let err = errno
+            if err != EINTR {
+                return (result, err)
+            }
+        }
+    }
+
+    private static func copyDataReaderToFd(
+        dataReader: ArchiveEntryReader,
+        fileFd: Int32,
+        memberPath: FilePath,
+        buffer: UnsafeMutableBufferPointer<UInt8>
+    ) throws {
+        guard let baseAddress = buffer.baseAddress else {
+            return
+        }
+        while true {
+            let bytesRead = dataReader.read(baseAddress, maxLength: buffer.count)
 
             if bytesRead < 0 {
                 throw ArchiveError.failedToExtractArchive("failed to read data for: \(memberPath)")
@@ -434,10 +530,32 @@ extension ArchiveReader {
                 break  // EOF
             }
 
-            let bytesWritten = write(fileFd, buffer, bytesRead)
-            guard bytesWritten == bytesRead else {
-                throw ArchiveError.failedToExtractArchive("failed to write data for: \(memberPath)")
+            try writeAll(from: baseAddress, count: bytesRead, to: fileFd, memberPath: memberPath)
+        }
+    }
+
+    internal static func writeAll(
+        from baseAddress: UnsafePointer<UInt8>,
+        count: Int,
+        to fileFd: Int32,
+        memberPath: FilePath
+    ) throws {
+        var totalWritten = 0
+        while totalWritten < count {
+            let bytesWritten = write(fileFd, baseAddress.advanced(by: totalWritten), count - totalWritten)
+            if bytesWritten < 0 {
+                let err = errno
+                if err == EINTR {
+                    continue
+                }
+                throw ArchiveError.failedToExtractArchive(
+                    "failed to write data for: \(memberPath) (\(Errno(rawValue: err)))"
+                )
             }
+            if bytesWritten == 0 {
+                throw ArchiveError.failedToExtractArchive("short write (0 bytes) for: \(memberPath)")
+            }
+            totalWritten += bytesWritten
         }
     }
 }

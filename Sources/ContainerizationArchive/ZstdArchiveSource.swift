@@ -46,7 +46,12 @@ final class ZstdArchiveSource {
 
     /// Opens `archive` on `source`.
     static func open(archive: OpaquePointer?, source: FileHandle) -> CInt {
-        guard let stream = ZSTD_createDStream(), ZSTD_isError(ZSTD_initDStream(stream)) == 0 else {
+        guard let stream = ZSTD_createDStream() else {
+            try? source.close()
+            return ARCHIVE_FATAL
+        }
+        guard ZSTD_isError(ZSTD_initDStream(stream)) == 0 else {
+            ZSTD_freeDStream(stream)
             try? source.close()
             return ARCHIVE_FATAL
         }
