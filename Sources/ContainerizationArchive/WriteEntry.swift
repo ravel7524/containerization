@@ -272,9 +272,16 @@ extension WriteEntry {
             var valuePtr: UnsafeRawPointer?
             var size: Int = 0
             while archive_entry_xattr_next(self.underlying, &namePtr, &valuePtr, &size) == 0 {
-                let _name = namePtr.map { String(cString: $0) }
-                let _value = valuePtr.map { Data(bytes: $0, count: size) }
-                guard let name = _name, let value = _value else {
+                guard let namePtr else {
+                    continue
+                }
+                let name = String(cString: namePtr)
+                let value: Data
+                if size == 0 {
+                    value = Data()
+                } else if let valuePtr, size > 0 {
+                    value = Data(bytes: valuePtr, count: size)
+                } else {
                     continue
                 }
                 attrs[name] = value
@@ -285,24 +292,48 @@ extension WriteEntry {
             archive_entry_xattr_clear(self.underlying)
             for (key, value) in newValue {
                 value.withUnsafeBytes { ptr in
-                    archive_entry_xattr_add_entry(self.underlying, key, ptr.baseAddress, [UInt8](value).count)
+                    archive_entry_xattr_add_entry(self.underlying, key, ptr.baseAddress, ptr.count)
                 }
             }
         }
     }
 
-    fileprivate func setDate(
+    internal static func posixTimestamp(for date: Date) -> (seconds: time_t, nanoseconds: CLong)? {
+        let ti = date.timeIntervalSince1970
+        guard ti.isFinite else {
+            return nil
+        }
+        let floorSeconds = floor(ti)
+        guard var sec = time_t(exactly: floorSeconds) else {
+            return nil
+        }
+        let roundedNsec = ((ti - floorSeconds) * 1_000_000_000).rounded()
+        let nsec: CLong
+        if roundedNsec >= 1_000_000_000 {
+            let (nextSec, overflow) = sec.addingReportingOverflow(1)
+            if !overflow {
+                sec = nextSec
+                nsec = 0
+            } else {
+                nsec = 999_999_999
+            }
+        } else if roundedNsec < 0 {
+            nsec = 0
+        } else {
+            nsec = CLong(roundedNsec)
+        }
+        return (sec, nsec)
+    }
+
+    private func setDate(
         _ date: Date?, _ underlying: OpaquePointer, _ setter: (OpaquePointer, time_t, CLong) -> Void,
         _ unset: (OpaquePointer) -> Void
     ) {
-        if let d = date {
-            let ti = d.timeIntervalSince1970
-            let seconds = floor(ti)
-            let nsec = max(0, min(1_000_000_000, ti - seconds * 1_000_000_000))
-            setter(underlying, time_t(seconds), CLong(nsec))
-        } else {
+        guard let date, let (sec, nsec) = Self.posixTimestamp(for: date) else {
             unset(underlying)
+            return
         }
+        setter(underlying, sec, nsec)
     }
 }
 
@@ -312,7 +343,7 @@ extension Date {
         _ nsec: (OpaquePointer) -> CLong
     ) {
         guard isSet(underlying) != 0 else { return nil }
-        let ti = TimeInterval(seconds(underlying)) + TimeInterval(nsec(underlying)) * 0.000_000_001
+        let ti = TimeInterval(seconds(underlying)) + TimeInterval(nsec(underlying)) / 1_000_000_000
         self.init(timeIntervalSince1970: ti)
     }
 }
