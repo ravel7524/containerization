@@ -136,10 +136,16 @@ extension EXT4.Formatter {
                     gid: entry.group,
                     xattrs: entry.xattrs)
             case .regular:
-                try self.create(
-                    path: path, mode: EXT4.Inode.Mode(.S_IFREG, UInt16(entry.permissions)), ts: ts, buf: streamReader,
-                    uid: entry.owner,
-                    gid: entry.group, xattrs: entry.xattrs, fileBuffer: reusableBuffer)
+                do {
+                    try self.create(
+                        path: path, mode: EXT4.Inode.Mode(.S_IFREG, UInt16(entry.permissions)), ts: ts, buf: streamReader,
+                        uid: entry.owner,
+                        gid: entry.group, xattrs: entry.xattrs, fileBuffer: reusableBuffer)
+                } catch EXT4.Formatter.Error.failedToReadStream {
+                    // The archive's own error says what is wrong with it, so prefer that one.
+                    try reader.throwIfStreamFailed()
+                    throw EXT4.Formatter.Error.failedToReadStream
+                }
 
                 if let progress, let size = entry.size {
                     await progress([.addSize(Int64(size))])

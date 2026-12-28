@@ -123,4 +123,30 @@ struct Ext4UnpackerTests {
         }
         try? formatter.close()
     }
+
+    @Test func archiveTruncatedInsideFileReportsArchiveError() async throws {
+        let directory = FileManager.default.uniqueTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let archive = directory.appendingPathComponent("layer.tar")
+        let writer = try ArchiveWriter(format: .paxRestricted, filter: .none, file: archive)
+        let contents = Data(repeating: 0x41, count: 1 << 20)
+        let entry = WriteEntry()
+        entry.path = "file"
+        entry.fileType = .regular
+        entry.permissions = 0o644
+        entry.size = Int64(contents.count)
+        try writer.writeEntry(entry: entry, data: contents)
+        try writer.finishEncoding()
+
+        // The headers are complete, and the archive ends in the middle of the file's contents.
+        let truncated = directory.appendingPathComponent("truncated.tar")
+        try Data(contentsOf: archive).prefix(contents.count / 2).write(to: truncated)
+
+        let formatter = try EXT4.Formatter(FilePath(directory.appendingPathComponent("rootfs.ext4").path))
+        await #expect(throws: ArchiveError.self) {
+            try await formatter.unpack(source: truncated, format: .paxRestricted, compression: .none)
+        }
+        try? formatter.close()
+    }
 }

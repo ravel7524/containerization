@@ -41,9 +41,13 @@ public struct ArchiveEntryReader: ReadableStream {
     /// Reads up to `maxLength` bytes into the provided buffer.
     /// Returns the number of bytes actually read, 0 for EOF, or -1 for error.
     public func read(_ buffer: UnsafeMutablePointer<UInt8>, maxLength: Int) -> Int {
-        guard let archive = reader?.underlying else { return -1 }
+        guard let reader, let archive = reader.underlying else { return -1 }
         let bytesRead = archive_read_data(archive, buffer, maxLength)
-        return bytesRead < 0 ? -1 : bytesRead
+        if bytesRead < 0 {
+            reader.recordStreamFailure(bytesRead)
+            return -1
+        }
+        return bytesRead
     }
 }
 
@@ -58,7 +62,7 @@ public final class ArchiveReader {
     private var tempFile: URL?
     private var streamFailure: ArchiveError?
 
-    private func recordStreamFailure(_ code: some BinaryInteger) {
+    fileprivate func recordStreamFailure(_ code: some BinaryInteger) {
         guard streamFailure == nil else {
             return
         }
