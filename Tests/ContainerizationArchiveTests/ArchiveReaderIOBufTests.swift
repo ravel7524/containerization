@@ -14,6 +14,7 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 
+import ContainerizationOS
 import Dispatch
 import Foundation
 import SystemPackage
@@ -88,18 +89,18 @@ struct ArchiveReaderIOBufTests {
                 == [FilePath.Component("a"), FilePath.Component("b"), FilePath.Component("c")]
         )
 
-        #expect(throws: ExtractedDirectoryCache.PathError.invalidRelativePath) {
+        #expect(throws: FileDescriptorOps.Error.invalidRelativePath) {
             _ = try ExtractedDirectoryCache.validateAndNormalize(FilePath("/abs/path"))
         }
-        #expect(throws: ExtractedDirectoryCache.PathError.invalidRelativePath) {
+        #expect(throws: FileDescriptorOps.Error.invalidRelativePath) {
             _ = try ExtractedDirectoryCache.validateAndNormalize(FilePath("../escape"))
         }
-        #expect(throws: ExtractedDirectoryCache.PathError.invalidRelativePath) {
+        #expect(throws: FileDescriptorOps.Error.invalidRelativePath) {
             _ = try ExtractedDirectoryCache.validateAndNormalize(FilePath("a/./../b"))
         }
     }
 
-    @Test func cacheLRUEvictionAndDeinitPreservesRoot() throws {
+    @Test func cacheClosesLeastRecentlyUsedDirectory() throws {
         let dir = try makeTempDir(name: "lru")
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -107,92 +108,66 @@ struct ArchiveReaderIOBufTests {
         defer { try? rootFd.close() }
         let rootId = try fileIdentity(of: rootFd)
 
-        let d1Key = [FilePath.Component("d1")]
-        let d2Key = [FilePath.Component("d2")]
-        let d3Key = [FilePath.Component("d3")]
-
         do {
-            var cache = ExtractedDirectoryCache(root: rootFd, maxEntries: 2)
-            let d1 = try cache.directoryDescriptor(for: FilePath("d1"), makeIntermediates: true)
-            let d1Id = try fileIdentity(of: d1.fd)
-            #expect(!d1.owned)
-            #expect(cache.count == 1)
+            var cache = ExtractedDirectoryCache(root: rootFd)
+            let first = try cache.directory(at: FilePath("d0"))
+            let firstId = try fileIdentity(of: first)
+            let second = try cache.directory(at: FilePath("d1"))
+            let secondId = try fileIdentity(of: second)
+            for i in 2..<ExtractedDirectoryCache.maxEntries {
+                _ = try cache.directory(at: FilePath("d\(i)"))
+            }
+            #expect(isOpenToSameFile(second, expected: secondId))
 
-            let d2 = try cache.directoryDescriptor(for: FilePath("d2"), makeIntermediates: true)
-            let d2Id = try fileIdentity(of: d2.fd)
-            #expect(!d2.owned)
-            #expect(cache.count == 2)
-
-            // Touch d1 so d2 becomes the LRU victim.
-            let d1Again = try cache.directoryDescriptor(for: FilePath("d1"), makeIntermediates: true)
-            #expect(d1Again.fd == d1.fd)
-
-            // Inserting d3 must evict d2 (not d1) and keep count bounded at 2.
-            let d3 = try cache.directoryDescriptor(for: FilePath("d3"), makeIntermediates: true)
-            #expect(!d3.owned)
-            #expect(cache.count == 2)
-            let hasD1 = cache.contains(d1Key)
-            let hasD2 = cache.contains(d2Key)
-            let hasD3 = cache.contains(d3Key)
-            #expect(hasD1)
-            #expect(!hasD2)
-            #expect(hasD3)
-
-            // Verify d1 remains open to the same directory and d2 is no longer open to d2.
-            #expect(isOpenToSameFile(d1.fd, expected: d1Id))
-            #expect(!isOpenToSameFile(d2.fd, expected: d2Id))
+            // Using d0 again leaves d1 as the least recently used, so it is the one that makes room.
+            let firstAgain = try cache.directory(at: FilePath("./d0"))
+            #expect(firstAgain == first)
+            _ = try cache.directory(at: FilePath("one-more"))
+            #expect(isOpenToSameFile(first, expected: firstId))
+            #expect(!isOpenToSameFile(second, expected: secondId))
         }
 
-        // After cache deinit, rootFd must still be open to the extraction root.
+        // The cache doesn't own the root.
         #expect(isOpenToSameFile(rootFd, expected: rootId))
     }
 
-    @Test func cacheMaxEntriesZeroAndOneWorkWithoutPrematureClose() throws {
-        let dir = try makeTempDir(name: "smallcap")
+    @Test func cacheOpensPathDeeperThanItsLimit() throws {
+        let dir = try makeTempDir(name: "deep")
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let rootFd = try FileDescriptor.open(FilePath(dir.path), .readOnly, options: [.closeOnExec])
         defer { try? rootFd.close() }
 
-        var cache0 = ExtractedDirectoryCache(root: rootFd, maxEntries: 0)
-        let uncached = try cache0.directoryDescriptor(for: FilePath("zero/a/b"), makeIntermediates: true)
-        #expect(uncached.owned)
-        #expect(cache0.count == 0)
-        _ = try fileIdentity(of: uncached.fd)
-        try uncached.fd.close()
+        let path = Array(repeating: "d", count: ExtractedDirectoryCache.maxEntries + 5).joined(separator: "/")
+        var cache = ExtractedDirectoryCache(root: rootFd)
+        let leaf = try cache.directory(at: FilePath(path))
 
-        var cache1 = ExtractedDirectoryCache(root: rootFd, maxEntries: 1)
-        let single = try cache1.directoryDescriptor(for: FilePath("one/a/b/c"), makeIntermediates: true)
-        #expect(!single.owned)
-        #expect(cache1.count == 1)
-        _ = try fileIdentity(of: single.fd)
+        let expected = try FileDescriptor.open(FilePath(dir.path + "/" + path), .readOnly, options: [.closeOnExec])
+        defer { try? expected.close() }
+        #expect(isOpenToSameFile(leaf, expected: try fileIdentity(of: expected)))
     }
 
-    @Test func cacheInvalidatePrefixHandlesRepeatedComponents() throws {
-        let dir = try makeTempDir(name: "repeated")
+    @Test func cacheRemoveAllClosesEverythingButTheRoot() throws {
+        let dir = try makeTempDir(name: "remove-all")
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let rootFd = try FileDescriptor.open(FilePath(dir.path), .readOnly, options: [.closeOnExec])
         defer { try? rootFd.close() }
+        let rootId = try fileIdentity(of: rootFd)
 
-        var cache = ExtractedDirectoryCache(root: rootFd, maxEntries: 16)
-        let leaf = try cache.directoryDescriptor(for: FilePath("a/a/b"), makeIntermediates: true)
-        let leafId = try fileIdentity(of: leaf.fd)
-        let top = try cache.directoryDescriptor(for: FilePath("a"), makeIntermediates: true)
-        let topId = try fileIdentity(of: top.fd)
-        #expect(cache.count == 3)
+        var cache = ExtractedDirectoryCache(root: rootFd)
+        let child = try cache.directory(at: FilePath("a/b"))
+        let childId = try fileIdentity(of: child)
+        let parent = try cache.directory(at: FilePath("a"))
+        let parentId = try fileIdentity(of: parent)
 
-        // Invalidating ["a", "a"] must close ["a", "a"] and ["a", "a", "b"], keeping ["a"] open.
-        cache.invalidatePrefix([FilePath.Component("a"), FilePath.Component("a")])
-        #expect(cache.count == 1)
-        let hasTop = cache.contains([FilePath.Component("a")])
-        let hasMid = cache.contains([FilePath.Component("a"), FilePath.Component("a")])
-        let hasLeaf = cache.contains([FilePath.Component("a"), FilePath.Component("a"), FilePath.Component("b")])
-        #expect(hasTop)
-        #expect(!hasMid)
-        #expect(!hasLeaf)
-        #expect(!isOpenToSameFile(leaf.fd, expected: leafId))
-        #expect(isOpenToSameFile(top.fd, expected: topId))
+        cache.removeAll()
+        #expect(!isOpenToSameFile(child, expected: childId))
+        #expect(!isOpenToSameFile(parent, expected: parentId))
+        #expect(isOpenToSameFile(rootFd, expected: rootId))
+
+        let reopened = try cache.directory(at: FilePath("a/b"))
+        #expect(isOpenToSameFile(reopened, expected: childId))
     }
 
     // MARK: - Extraction correctness & replacement tests
@@ -310,7 +285,7 @@ struct ArchiveReaderIOBufTests {
 
         let extractDir = dir.appendingPathComponent("out")
         let reader = try ArchiveReader(format: .paxRestricted, filter: .none, file: archiveURL)
-        #expect(throws: ExtractedDirectoryCache.PathError.self) {
+        #expect(throws: FileDescriptorOps.Error.self) {
             _ = try reader.extractContents(to: extractDir)
         }
     }
@@ -335,7 +310,7 @@ struct ArchiveReaderIOBufTests {
 
         let extractDir = dir.appendingPathComponent("out")
         let reader = try ArchiveReader(format: .paxRestricted, filter: .none, file: archiveURL)
-        #expect(throws: ExtractedDirectoryCache.PathError.self) {
+        #expect(throws: FileDescriptorOps.Error.self) {
             _ = try reader.extractContents(to: extractDir)
         }
     }

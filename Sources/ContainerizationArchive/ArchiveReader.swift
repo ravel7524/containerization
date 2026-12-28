@@ -388,23 +388,18 @@ extension ArchiveReader {
                     _ = try ExtractedDirectoryCache.validateAndNormalize(relativePath)
                     throw ArchiveError.failedToExtractArchive("failed to create file: \(memberPath)")
                 }
-                let parent = try dirCache.directoryDescriptor(for: relativePath, makeIntermediates: true)
-                defer {
-                    if parent.owned {
-                        try? parent.fd.close()
-                    }
-                }
+                let parent = try dirCache.directory(at: relativePath)
 
                 // Open file for writing using openat with O_NOFOLLOW to prevent TOC-TOU attacks
                 let fileMode = entry.permissions & 0o777  // Mask to permission bits only
-                var opened = Self.openRegularFileExclusive(in: parent.fd, name: lastComponent.string, mode: fileMode)
+                var opened = Self.openRegularFileExclusive(in: parent, name: lastComponent.string, mode: fileMode)
                 if opened.fd < 0 && (opened.err == EEXIST || opened.err == EISDIR || opened.err == ELOOP) {
                     // Remove existing entry if present (mimics containerd's "last entry wins" behavior)
-                    try? FileDescriptorOps.unlinkRecursive(parent.fd, filename: lastComponent)
-                    opened = Self.openRegularFileExclusive(in: parent.fd, name: lastComponent.string, mode: fileMode)
+                    try? FileDescriptorOps.unlinkRecursive(parent, filename: lastComponent)
+                    opened = Self.openRegularFileExclusive(in: parent, name: lastComponent.string, mode: fileMode)
                     // The removed entry can be cached under another spelling on a case-insensitive file system, so
-                    // drop every cached directory. This closes `parent.fd`, which isn't used after this point.
-                    dirCache.invalidatePrefix([])
+                    // drop every cached directory. This closes `parent`, which isn't used after this point.
+                    dirCache.removeAll()
                 }
                 guard opened.fd >= 0 else {
                     throw ArchiveError.failedToExtractArchive("failed to create file: \(memberPath)")
@@ -419,15 +414,10 @@ extension ArchiveReader {
                 )
                 setFileAttributes(fd: opened.fd, entry: entry)
             case .directory:
-                let dir = try dirCache.directoryDescriptor(for: memberPath, makeIntermediates: true)
-                defer {
-                    if dir.owned {
-                        try? dir.fd.close()
-                    }
-                }
-                setFileAttributes(fd: dir.fd.rawValue, entry: entry)
+                let dir = try dirCache.directory(at: memberPath)
+                setFileAttributes(fd: dir.rawValue, entry: entry)
                 if (entry.permissions & 0o500) != 0o500 {
-                    dirCache.invalidatePrefix([])
+                    dirCache.removeAll()
                 }
             case .symbolicLink:
                 guard let targetPath = (entry.symlinkTarget.map { FilePath($0) }) else {
@@ -440,21 +430,16 @@ extension ArchiveReader {
                     _ = try ExtractedDirectoryCache.validateAndNormalize(relativePath)
                     throw ArchiveError.failedToExtractArchive("failed to create symlink: \(targetPath) <- \(memberPath)")
                 }
-                let parent = try dirCache.directoryDescriptor(for: relativePath, makeIntermediates: true)
-                defer {
-                    if parent.owned {
-                        try? parent.fd.close()
-                    }
-                }
+                let parent = try dirCache.directory(at: relativePath)
 
-                var created = Self.createSymlink(target: targetPath.string, in: parent.fd, name: lastComponent.string)
+                var created = Self.createSymlink(target: targetPath.string, in: parent, name: lastComponent.string)
                 if created.result != 0 && created.err == EEXIST {
                     // Remove existing entry if present (mimics containerd's "last entry wins" behavior)
-                    try? FileDescriptorOps.unlinkRecursive(parent.fd, filename: lastComponent)
-                    created = Self.createSymlink(target: targetPath.string, in: parent.fd, name: lastComponent.string)
+                    try? FileDescriptorOps.unlinkRecursive(parent, filename: lastComponent)
+                    created = Self.createSymlink(target: targetPath.string, in: parent, name: lastComponent.string)
                     // The removed entry can be cached under another spelling on a case-insensitive file system, so
-                    // drop every cached directory. This closes `parent.fd`, which isn't used after this point.
-                    dirCache.invalidatePrefix([])
+                    // drop every cached directory. This closes `parent`, which isn't used after this point.
+                    dirCache.removeAll()
                 }
                 guard created.result == 0 else {
                     throw ArchiveError.failedToExtractArchive("failed to create symlink: \(targetPath) <- \(memberPath)")

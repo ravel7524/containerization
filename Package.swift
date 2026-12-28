@@ -230,6 +230,7 @@ let package = Package(
             name: "ContainerizationArchiveTests",
             dependencies: [
                 "ContainerizationArchive",
+                "ContainerizationOS",
                 .product(name: "libzstd", package: "zstd"),
             ],
             resources: [

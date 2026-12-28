@@ -17,33 +17,26 @@
 import ContainerizationOS
 import SystemPackage
 
-/// A bounded LRU cache of verified, `O_NOFOLLOW`-opened directory descriptors rooted at
-/// an extraction root directory.
+/// The directories an extraction has opened beneath its root, kept open so that the next entry in
+/// the same directory doesn't have to open every parent again.
 ///
-/// Built strictly on public `FileDescriptorOps` primitives so every cached descriptor is
-/// guaranteed to reside beneath `root` without ever following symbolic links. Owned as a
-/// `~Copyable` value so all cached child descriptors are closed deterministically on exit
-/// without ever closing the borrowed `root` descriptor.
+/// Directories are opened only through `FileDescriptorOps`, one component at a time, so a symbolic
+/// link is never followed. The cache closes the descriptors it opened, but never `root`.
 internal struct ExtractedDirectoryCache: ~Copyable {
-    internal typealias PathError = FileDescriptorOps.Error
+    /// The most directories kept open. The least recently used one is closed to make room for another.
+    static let maxEntries = 64
 
-    private struct CacheEntry {
-        var fd: FileDescriptor
+    private struct Entry {
+        let fd: FileDescriptor
         var lastUsed: UInt64
     }
 
     private let root: FileDescriptor
-    private let maxEntries: Int
-    private var entries: [[FilePath.Component]: CacheEntry] = [:]
-    private var componentCounts: [FilePath.Component: Int] = [:]
+    private var entries: [[FilePath.Component]: Entry] = [:]
     private var clock: UInt64 = 0
-    private var lastRawPath: FilePath?
-    private var lastHitKey: [FilePath.Component]?
 
-    internal init(root: FileDescriptor, maxEntries: Int = 64) {
-        precondition(maxEntries >= 0, "maxEntries must be non-negative")
+    init(root: FileDescriptor) {
         self.root = root
-        self.maxEntries = maxEntries
     }
 
     deinit {
@@ -52,229 +45,69 @@ internal struct ExtractedDirectoryCache: ~Copyable {
         }
     }
 
-    /// Number of currently cached child directory descriptors (excludes `root`).
-    internal var count: Int {
-        entries.count
-    }
-
-    /// Returns whether `key` currently has a cached directory descriptor.
-    internal func contains(_ key: [FilePath.Component]) -> Bool {
-        entries[key] != nil
-    }
-
-    /// Validates that `path` is a plain relative path without `..` components, then
-    /// canonicalizes it by omitting `.` components.
-    internal static func validateAndNormalize(_ path: FilePath) throws -> [FilePath.Component] {
-        guard !path.isAbsolute else {
+    /// Returns the components of `path` without any `.`, and throws if it is absolute or contains `..`.
+    static func validateAndNormalize(_ path: FilePath) throws -> [FilePath.Component] {
+        guard !path.isAbsolute, !path.components.contains(where: { $0 == ".." }) else {
             throw FileDescriptorOps.Error.invalidRelativePath
         }
-        var normalized: [FilePath.Component] = []
-        for component in path.components {
-            if component == ".." {
-                throw FileDescriptorOps.Error.invalidRelativePath
-            }
-            if component == "." {
-                continue
-            }
-            normalized.append(component)
-        }
-        return normalized
+        return path.components.filter { $0 != "." }
     }
 
-    /// Returns a directory descriptor for `rawPath` beneath `root`, creating missing
-    /// components when `makeIntermediates` is true (or for the final component).
+    /// Returns a descriptor for the directory at `path` beneath the root. Missing directories are created, and a
+    /// file or symbolic link in the place of a directory is replaced by one.
     ///
-    /// When `owned` is `true` (only when `maxEntries == 0`), the caller must close `fd`.
-    /// When `owned` is `false`, `fd` is borrowed from either `root` or this cache and
-    /// remains valid until the next mutating call that evicts or invalidates `components`.
-    internal mutating func directoryDescriptor(
-        for rawPath: FilePath,
-        permissions: FilePermissions? = nil,
-        makeIntermediates: Bool = true
-    ) throws -> (fd: FileDescriptor, owned: Bool, components: [FilePath.Component]) {
-        if rawPath.isEmpty {
-            return (root, false, [])
-        }
+    /// The caller must not close the descriptor. It is valid until the next call to a mutating method.
+    mutating func directory(at path: FilePath) throws -> FileDescriptor {
+        let components = try Self.validateAndNormalize(path)
 
-        if maxEntries > 0, let lastRaw = lastRawPath, lastRaw == rawPath, let key = lastHitKey,
-            let entry = entries[key]
-        {
-            clock &+= 1
-            entries[key]?.lastUsed = clock
-            return (entry.fd, false, key)
-        }
-
-        let components = try Self.validateAndNormalize(rawPath)
-        if components.isEmpty {
-            return (root, false, [])
-        }
-
-        if maxEntries == 0 {
-            let walked = try walkUncached(
-                components,
-                permissions: permissions,
-                makeIntermediates: makeIntermediates
-            )
-            return (walked, true, components)
-        }
-
-        if let entry = entries[components] {
-            clock &+= 1
-            entries[components]?.lastUsed = clock
-            lastRawPath = rawPath
-            lastHitKey = components
-            return (entry.fd, false, components)
-        }
-
-        var currentFd = root
-        var startIndex = 0
-        if components.count > 1 {
-            for prefixLen in stride(from: components.count - 1, through: 1, by: -1) {
-                let prefix = Array(components[0..<prefixLen])
-                if let entry = entries[prefix] {
-                    clock &+= 1
-                    entries[prefix]?.lastUsed = clock
-                    currentFd = entry.fd
-                    startIndex = prefixLen
-                    break
-                }
-            }
-        }
-
-        for index in startIndex..<components.count {
-            let isLast = index == components.count - 1
-            let nextFd = try Self.openOrCreateDirectory(
-                currentFd,
-                components[index],
-                permissions: permissions,
-                allowCreate: makeIntermediates || isLast
-            )
-            let key = Array(components[0...index])
-            insert(key: key, fd: nextFd)
-            currentFd = nextFd
-        }
-
-        lastRawPath = rawPath
-        lastHitKey = components
-        return (currentFd, false, components)
-    }
-
-    /// Evicts and closes all cached directory descriptors at or beneath `prefix`.
-    internal mutating func invalidatePrefix(_ prefix: [FilePath.Component]) {
-        if prefix.isEmpty {
-            let allKeys = Array(entries.keys)
-            for key in allKeys {
-                removeKey(key)
-            }
-            return
-        }
-        guard
-            let first = prefix.first, (componentCounts[first] ?? 0) > 0,
-            let last = prefix.last, (componentCounts[last] ?? 0) > 0
-        else {
-            return
-        }
-
-        let toRemove = entries.keys.filter { $0.starts(with: prefix) }
-        for key in toRemove {
-            removeKey(key)
-        }
-    }
-
-    private mutating func insert(key: [FilePath.Component], fd: FileDescriptor) {
-        if entries[key] != nil {
-            removeKey(key)
-        }
-        while entries.count >= maxEntries {
-            guard let victimKey = entries.min(by: { $0.value.lastUsed < $1.value.lastUsed })?.key else {
+        // Start from the deepest directory on the path that is still open.
+        var current = root
+        var depth = 0
+        for length in stride(from: components.count, to: 0, by: -1) {
+            let key = Array(components[..<length])
+            if let entry = entries[key] {
+                clock += 1
+                entries[key]?.lastUsed = clock
+                current = entry.fd
+                depth = length
                 break
             }
-            removeKey(victimKey)
         }
 
-        clock &+= 1
-        entries[key] = CacheEntry(fd: fd, lastUsed: clock)
-        for component in key {
-            componentCounts[component, default: 0] += 1
+        for index in depth..<components.count {
+            let next = try Self.openOrCreateDirectory(current, components[index])
+            insert(next, for: Array(components[...index]))
+            current = next
         }
+        return current
     }
 
-    private mutating func removeKey(_ key: [FilePath.Component]) {
-        guard let removed = entries.removeValue(forKey: key) else {
-            return
+    /// Closes every directory in the cache.
+    mutating func removeAll() {
+        for entry in entries.values {
+            try? entry.fd.close()
         }
-        try? removed.fd.close()
-        for component in key {
-            if let count = componentCounts[component] {
-                if count <= 1 {
-                    componentCounts.removeValue(forKey: component)
-                } else {
-                    componentCounts[component] = count - 1
-                }
-            }
-        }
-        if lastHitKey == key {
-            lastHitKey = nil
-            lastRawPath = nil
-        }
+        entries.removeAll(keepingCapacity: true)
     }
 
-    private func walkUncached(
-        _ components: [FilePath.Component],
-        permissions: FilePermissions?,
-        makeIntermediates: Bool
-    ) throws -> FileDescriptor {
-        var current = root
-        var ownsCurrent = false
-        do {
-            for (index, component) in components.enumerated() {
-                let isLast = index == components.count - 1
-                let next = try Self.openOrCreateDirectory(
-                    current,
-                    component,
-                    permissions: permissions,
-                    allowCreate: makeIntermediates || isLast
-                )
-                if ownsCurrent {
-                    try? current.close()
-                }
-                current = next
-                ownsCurrent = true
-            }
-            return current
-        } catch {
-            if ownsCurrent {
-                try? current.close()
-            }
-            throw error
+    private mutating func insert(_ fd: FileDescriptor, for key: [FilePath.Component]) {
+        if entries.count >= Self.maxEntries, let oldest = entries.min(by: { $0.value.lastUsed < $1.value.lastUsed }) {
+            try? oldest.value.fd.close()
+            entries.removeValue(forKey: oldest.key)
         }
+        clock += 1
+        entries[key] = Entry(fd: fd, lastUsed: clock)
     }
 
-    private static func openOrCreateDirectory(
-        _ parent: FileDescriptor,
-        _ name: FilePath.Component,
-        permissions: FilePermissions?,
-        allowCreate: Bool
-    ) throws -> FileDescriptor {
+    private static func openOrCreateDirectory(_ parent: FileDescriptor, _ name: FilePath.Component) throws -> FileDescriptor {
         do {
             return try FileDescriptorOps.openDirectory(parent, name)
-        } catch let error as FileDescriptorOps.Error {
-            switch error {
-            case .notFound:
-                guard allowCreate else {
-                    throw FileDescriptorOps.Error.invalidPathComponent
-                }
-            case .cannotFollowSymlink, .conflict:
-                guard allowCreate else {
-                    throw FileDescriptorOps.Error.invalidPathComponent
-                }
-                try FileDescriptorOps.unlink(parent, name)
-            default:
-                throw error
-            }
+        } catch FileDescriptorOps.Error.notFound {
+            // Created below.
+        } catch FileDescriptorOps.Error.cannotFollowSymlink, FileDescriptorOps.Error.conflict {
+            try FileDescriptorOps.unlink(parent, name)
         }
-
-        try FileDescriptorOps.makeDirectory(parent, name, permissions: permissions)
+        try FileDescriptorOps.makeDirectory(parent, name)
         return try FileDescriptorOps.openDirectory(parent, name)
     }
 }
