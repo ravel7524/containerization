@@ -1196,8 +1196,8 @@ extension EXT4 {
         }
 
         // MARK: Private and internal methods and properties
-        private static let writeBufferCapacity = 256 * 1024
-        private static let directWriteThreshold = 64 * 1024
+        static let writeBufferCapacity = 256 * 1024
+        static let directWriteThreshold = 64 * 1024
         private var writeBuffer: [UInt8] = []
         private var currentPos: UInt64 = 0
         private var tree: FileTree
